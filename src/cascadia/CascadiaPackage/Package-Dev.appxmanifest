@@ -17,7 +17,7 @@
   IgnorableNamespaces="uap mp rescap uap3 desktop6 virtualization">
 
   <Identity
-    Name="WindowsTerminalDev"
+    Name="WindowsTerminalDevA"
     Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
     Version="0.0.1.0" />
 

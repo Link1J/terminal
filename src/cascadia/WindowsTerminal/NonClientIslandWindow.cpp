@@ -146,6 +146,9 @@ LRESULT NonClientIslandWindow::_InputSinkMessageHandler(UINT const message,
                                                         WPARAM const wparam,
                                                         LPARAM const lparam) noexcept
 {
+    if (SendMessageW(_interopWindowHandle, message, wparam, lparam) == 0)
+        return 0;
+
     switch (message)
     {
     case WM_NCHITTEST:
@@ -303,6 +306,7 @@ void NonClientIslandWindow::_ResizeDragBarWindow() noexcept
                      rect.height(),
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetLayeredWindowAttributes(_dragBarWindow.get(), 0, 255, LWA_ALPHA);
+        _UpdateDragRegionHoles();
     }
     else
     {
@@ -322,6 +326,12 @@ void NonClientIslandWindow::_OnDragBarSizeChanged(winrt::Windows::Foundation::II
                                                   winrt::Windows::UI::Xaml::SizeChangedEventArgs /*eventArgs*/)
 {
     _ResizeDragBarWindow();
+}
+
+void NonClientIslandWindow::_OnTabRowScrolled(winrt::Windows::Foundation::IInspectable /* sender */,
+                                              winrt::Windows::UI::Xaml::Controls::ScrollViewerViewChangingEventArgs /* eventArgs */)
+{
+    _UpdateDragRegionHoles();
 }
 
 void NonClientIslandWindow::OnAppInitialized()
@@ -385,6 +395,21 @@ void NonClientIslandWindow::SetContent(winrt::Windows::UI::Xaml::UIElement conte
     }
 }
 
+// From https://learn.microsoft.com/en-us/uwp/api/windows.ui.xaml.media.visualtreehelper?view=winrt-22621
+template<typename T>
+static T FindChild(DependencyObject startNode)
+{
+    for (uint32_t i = 0, count = Media::VisualTreeHelper::GetChildrenCount(startNode); i < count; i++)
+    {
+        DependencyObject current = Media::VisualTreeHelper::GetChild(startNode, i);
+        if (auto out = current.try_as<T>())
+            return out;
+        if (auto out = FindChild<T>(current))
+            return out;
+    }
+    return nullptr;
+}
+
 // Method Description:
 // - Set the content of the "titlebar area" of our window to the given content.
 // Arguments:
@@ -403,6 +428,18 @@ void NonClientIslandWindow::SetTitlebarContent(winrt::Windows::UI::Xaml::UIEleme
     if (fwe)
     {
         fwe.SizeChanged({ this, &NonClientIslandWindow::_OnDragBarSizeChanged });
+
+        const auto trc = fwe.try_as<winrt::TerminalApp::TabRowControl>();
+        if (trc)
+        {
+            auto view = trc.TabView();
+            view.Loaded([this, view](auto...) {
+                auto scroll = FindChild<Controls::ScrollViewer>(view);
+                if (!scroll)
+                    return;
+                scroll.ViewChanging({ this, &NonClientIslandWindow::_OnTabRowScrolled });
+            });
+        }
     }
 }
 
@@ -454,7 +491,7 @@ til::rect NonClientIslandWindow::_GetDragAreaRect() const noexcept
         const auto x = gsl::narrow_cast<til::CoordType>(clientDragBarRect.X * scale);
 
         return {
-            x,
+            0,
             gsl::narrow_cast<til::CoordType>(clientDragBarRect.Y * scale),
             gsl::narrow_cast<til::CoordType>((clientDragBarRect.Width + clientDragBarRect.X) * scale) - x,
             gsl::narrow_cast<til::CoordType>((clientDragBarRect.Height + clientDragBarRect.Y) * scale),
@@ -1152,4 +1189,115 @@ void NonClientIslandWindow::UseMica(const bool newValue, const double titlebarOp
     IslandWindow::UseMica(newValue, titlebarOpacity);
 
     _UpdateFrameMargins();
+}
+
+static wil::unique_hrgn create_rect(UIElement element, wil::unique_hrgn const& mask = nullptr)
+{
+    auto si = element.ActualSize();
+    winrt::Windows::Foundation::Rect winrt_rect{
+        0,
+        0,
+        si.x,
+        si.y,
+    };
+
+    if (auto control = element.try_as<Controls::Control>())
+    {
+        auto pa = control.Padding();
+        winrt_rect.X += gsl::narrow_cast<float>(pa.Left);
+        winrt_rect.Y += gsl::narrow_cast<float>(pa.Top);
+        winrt_rect.Width -= gsl::narrow_cast<float>(pa.Left + pa.Right);
+        winrt_rect.Height -= gsl::narrow_cast<float>(pa.Top + pa.Bottom);
+    }
+    else if (auto control = element.try_as<Controls::Border>())
+    {
+        auto pa = control.Padding();
+        winrt_rect.X += gsl::narrow_cast<float>(pa.Left);
+        winrt_rect.Y += gsl::narrow_cast<float>(pa.Top);
+        winrt_rect.Width -= gsl::narrow_cast<float>(pa.Left + pa.Right);
+        winrt_rect.Height -= gsl::narrow_cast<float>(pa.Top + pa.Bottom);
+    }
+
+    til::rect tilr{
+        til::math::rounding,
+        element.TransformToVisual(nullptr).TransformBounds(winrt_rect)
+    };
+
+    wil::unique_hrgn output{
+        CreateRectRgnIndirect(std::addressof(tilr.to_win32_rect()))
+    };
+    if (mask)
+        CombineRgn(output.get(), output.get(), mask.get(), RGN_AND);
+    return output;
+}
+
+void NonClientIslandWindow::_UpdateDragRegionHoles()
+{
+    // Check that there is a tabrow, with a tab view to hack at.
+    // auto tabrow = _titlebar.Content().try_as<winrt::TerminalApp::TabRowControl>();
+    if (!tabrow)
+    {
+        SetWindowRgn(_dragBarWindow.get(), nullptr, true);
+        return;
+    }
+    auto tabbar = tabrow.TabView();
+    if (!tabbar)
+    {
+        SetWindowRgn(_dragBarWindow.get(), nullptr, true);
+        return;
+    }
+
+    wil::unique_hrgn mask{ CreateRectRgn(0, 0, 0, 0) };
+
+    // Add any tabs to the mask. Very hacky stuff in here.
+    if (tabbar.TabItems().Size() > 0)
+    {
+        auto first_tab = tabbar.TabItems().GetAt(0).as<DependencyObject>();
+
+        // Find the ScrollContentPresenter for the tabs. The FindChild function that was used in
+        // SetTitlebarContent could be used here, but can just look up the tree to find it, which
+        // should be more accurate then FindChild.
+        auto spc = Media::VisualTreeHelper::GetParent(
+                       Media::VisualTreeHelper::GetParent(
+                           Media::VisualTreeHelper::GetParent(first_tab)))
+                       .as<Controls::ScrollContentPresenter>();
+
+        auto tab_mask = create_rect(spc); // For making sure the tabs don't punch hole outside the visible area
+        for (auto tabs = tabbar.TabItems(); auto t : tabs)
+        {
+            auto element = t.try_as<UIElement>();
+            if (!element && element.Visibility() != Visibility::Visible)
+                continue;
+            CombineRgn(mask.get(), mask.get(), create_rect(element, tab_mask).get(), RGN_OR);
+        }
+
+        // Add every thing that isn't a tab, but interacts with the ScrollContentPresenter.
+        auto grid = Media::VisualTreeHelper::GetParent(spc);
+        for (uint32_t i = 0, m = Media::VisualTreeHelper::GetChildrenCount(grid); i < m; i++)
+        {
+            auto element = Media::VisualTreeHelper::GetChild(grid, i).try_as<UIElement>();
+
+            // Make sure that the element is something you can click on, and is not the ScrollContentPresenter.
+            // The ScrollContentPresenter was handled above.
+            if (!element || element.Visibility() != Visibility::Visible || element.ActualSize().y < 5 || element == spc)
+                continue;
+
+            CombineRgn(mask.get(), mask.get(), create_rect(element).get(), RGN_OR);
+        }
+    }
+
+    // Add the new tab stuff. Will probably stop working depending on if the grid is removed with that border
+    if (auto part = tabbar.TabStripFooter().try_as<Controls::Grid>())
+    {
+        if (auto element = part.Children().GetAt(part.Children().Size() - 1).try_as<UIElement>())
+        {
+            CombineRgn(mask.get(), mask.get(), create_rect(element).get(), RGN_OR);
+        }
+    }
+
+    // Punch holes in the drag bar.
+    til::rect rect{ _GetDragAreaRect() };
+    wil::unique_hrgn out{ CreateRectRgnIndirect(std::addressof(rect.to_win32_rect())) };
+    CombineRgn(out.get(), out.get(), mask.get(), RGN_DIFF);
+    SetWindowRgn(_dragBarWindow.get(), out.get(), true);
 }
